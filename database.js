@@ -1,7 +1,7 @@
 /**
  * @module database
- * @description SQLite storage for the JWKS server's RSA private keys.
- * Keys are persisted to totally_not_my_privateKeys.db so they survive server restarts.
+ * @description SQLite storage for the JWKS server's RSA private keys and registered users.
+ * Data is persisted to totally_not_my_privateKeys.db so it survives server restarts.
  * Private keys are AES-256-GCM encrypted before they're written (see encryption.js)
  * and decrypted when read, so the database file never holds plaintext keys.
  * Every query uses ? placeholders so values are always bound as data, never
@@ -22,12 +22,20 @@ const { encrypt, decrypt } = require('./encryption');
  * @property {number} exp - Unix timestamp (seconds) when this key expires.
  */
 
+/**
+ * A user row as returned by getUserByUsername(). The password hash is never selected.
+ *
+ * @typedef {Object} UserRow
+ * @property {number} id - User ID, auto-assigned by SQLite.
+ * @property {string} username - The user's unique username.
+ */
+
 /** @type {import('better-sqlite3').Database} Shared database connection, set by initializeDatabase(). */
 let db;
 
 /**
- * Opens (or creates) the database file and creates the keys table if it doesn't exist.
- * Called automatically when this module is loaded.
+ * Opens (or creates) the database file and creates the keys and users tables
+ * if they don't exist. Called automatically when this module is loaded.
  *
  * When NODE_ENV is 'test' (Jest sets this automatically), a throwaway in-memory
  * database is used instead, so tests never modify the real key file. Calling this
@@ -47,12 +55,74 @@ function initializeDatabase() {
         kid INTEGER PRIMARY KEY AUTOINCREMENT,
         key BLOB NOT NULL,
         exp INTEGER NOT NULL
-    )
+      )
+    `);
+
+  db.exec(`
+      CREATE TABLE IF NOT EXISTS users(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        username TEXT NOT NULL UNIQUE,
+        password_hash TEXT NOT NULL,
+        email TEXT UNIQUE,
+        date_registered TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        last_login TIMESTAMP      
+      )
     `);
 
   console.log('Database initialized successfully.');
 
   return db;
+}
+
+/**
+ * Returns the current database connection, e.g. so tests can inspect raw rows.
+ *
+ * @returns {import('better-sqlite3').Database} The open database connection.
+ * @throws {Error} If initializeDatabase() hasn't been called yet.
+ */
+function getDatabase() {
+  if (!db) {
+    throw new Error('Database not initialized. Call initializeDatabase() first.');
+  }
+  return db;
+}
+
+/**
+ * Saves a new user and their Argon2 password hash to the users table.
+ * date_registered is filled in automatically by its DEFAULT CURRENT_TIMESTAMP.
+ *
+ * @param {string} username - The user's username (must be unique).
+ * @param {string} passwordHash - The encoded Argon2id hash ($argon2id$v=19$...), never the plaintext password.
+ * @param {string} [email] - The user's email (must be unique if given); stored as NULL when omitted.
+ * @returns {number} The id SQLite assigned to the new user.
+ * @throws {Error} With code 'SQLITE_CONSTRAINT_UNIQUE' if the username or email is already taken.
+ */
+function createUser(username, passwordHash, email) {
+  const stmt = db.prepare('INSERT INTO users (username, password_hash, email) VALUES (?, ?, ?)');
+  const info = stmt.run(username, passwordHash, email || null);
+  return info.lastInsertRowid;
+}
+
+/**
+ * Looks up a user by username, e.g. to find the user_id for an auth log entry.
+ *
+ * @param {string} username - The username to look up.
+ * @returns {UserRow|undefined} The user's id and username, or undefined if no such user exists.
+ */
+function getUserByUsername(username) {
+  const stmt = db.prepare('SELECT id, username FROM users WHERE username = ?');
+  return stmt.get(username);
+}
+
+/**
+ * Sets a user's last_login to the current time (UTC).
+ *
+ * @param {number} userId - The id of the user who just authenticated.
+ * @returns {void}
+ */
+function updateLastLogin(userId) {
+  const stmt = db.prepare('UPDATE users SET last_login = CURRENT_TIMESTAMP WHERE id = ?');
+  stmt.run(userId);
 }
 
 /**
@@ -115,7 +185,11 @@ initializeDatabase();
 
 module.exports = {
   initializeDatabase,
+  getDatabase,
   insertKey,
   getKey,
+  createUser,
+  getUserByUsername,
+  updateLastLogin,
   getValidKeys
 };
