@@ -1,0 +1,1 @@
+process.env.NOT_MY_KEY = 'test-only-key-not-a-secret';
