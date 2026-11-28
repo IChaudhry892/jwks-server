@@ -2,13 +2,14 @@
  * @module server
  * @description RESTful JWKS server that serves public keys in JWKS format
  * and issues signed JWTs for authentication, and registers users with
- * Argon2id-hashed passwords. Keys and users are stored in the SQLite
+ * Argon2id-hashed passwords. Keys, users, and auth logs are stored in the SQLite
  * database (see database.js). Implements proper HTTP method enforcement and
  * RESTful status codes.
  *
  * Endpoints:
  *   GET  /.well-known/jwks.json - Serves unexpired public keys in JWKS format
- *   POST /auth                  - Issues a signed JWT (supports the ?expired query param)
+ *   POST /auth                  - Issues a signed JWT (supports the ?expired query param);
+ *                                 rate-limited to 10 requests/second per IP
  *   POST /register              - Registers a user and returns a generated UUIDv4 password
  */
 
@@ -16,6 +17,7 @@ const express = require('express');
 const jwt = require('jsonwebtoken');
 const { getKey, getValidKeys, createUser, getUserByUsername, updateLastLogin, insertAuthLog } = require('./database');
 const { rowToJWK } = require('./keyManager');
+const { createRateLimiter } = require('./rateLimiter');
 const crypto = require('crypto');
 const argon2 = require('argon2');
 
@@ -36,6 +38,14 @@ const ARGON2_OPTIONS = {
   hashLength: 32,
   saltLength: 16
 };
+
+/**
+ * Rate limiter for POST /auth: at most 10 requests per second per IP.
+ * Requests over the limit get 429 Too Many Requests and never reach the /auth
+ * handler, so they are not logged. Exported so tests can call
+ * authRateLimiter.reset() between test cases.
+ */
+const authRateLimiter = createRateLimiter({ limit: 10, windowMs: 1000 });
 
 /**
  * Extracts the username from a POST /auth request, used to find the user_id for
@@ -102,11 +112,15 @@ app.get('/.well-known/jwks.json', (req, res) => {
  * If the user is registered, their last_login is also updated. Requests that fail
  * with a 500 are not logged.
  *
+ * Runs behind authRateLimiter: an IP that sends more than 10 requests within one
+ * second gets a 429 for the extra requests, and those requests are not logged.
+ *
  * @queryParam {string} [expired] - If present, issue a JWT signed with an expired key.
  * @returns {string} 200 - A signed JWT string.
+ * @returns {Object} 429 - Too Many Requests if the rate limit is exceeded (with a Retry-After header).
  * @returns {Object} 500 - Internal server error if no appropriate key is found or signing fails.
  */
-app.post('/auth', (req, res) => {
+app.post('/auth', authRateLimiter, (req, res) => {
   try {
     // Check if the "expired" query parameter is present (regardless of its value)
     const isExpiredRequested = req.query.expired !== undefined;
@@ -219,4 +233,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { app, server };
+module.exports = { app, server, authRateLimiter };
