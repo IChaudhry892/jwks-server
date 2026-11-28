@@ -1,6 +1,7 @@
 /**
  * @module database
- * @description SQLite storage for the JWKS server's RSA private keys and registered users.
+ * @description SQLite storage for the JWKS server's RSA private keys, registered users,
+ * and authentication request logs.
  * Data is persisted to totally_not_my_privateKeys.db so it survives server restarts.
  * Private keys are AES-256-GCM encrypted before they're written (see encryption.js)
  * and decrypted when read, so the database file never holds plaintext keys.
@@ -34,8 +35,9 @@ const { encrypt, decrypt } = require('./encryption');
 let db;
 
 /**
- * Opens (or creates) the database file and creates the keys and users tables
- * if they don't exist. Called automatically when this module is loaded.
+ * Opens (or creates) the database file and creates the keys, users, and auth_logs
+ * tables if they don't exist. users is created before auth_logs because
+ * auth_logs.user_id references it. Called automatically when this module is loaded.
  *
  * When NODE_ENV is 'test' (Jest sets this automatically), a throwaway in-memory
  * database is used instead, so tests never modify the real key file. Calling this
@@ -66,6 +68,16 @@ function initializeDatabase() {
         email TEXT UNIQUE,
         date_registered TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
         last_login TIMESTAMP      
+      )
+    `);
+
+  db.exec(`
+      CREATE TABLE IF NOT EXISTS auth_logs(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        request_ip TEXT NOT NULL,
+        request_timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        user_id INTEGER,
+        FOREIGN KEY(user_id) REFERENCES users(id)
       )
     `);
 
@@ -126,6 +138,21 @@ function updateLastLogin(userId) {
 }
 
 /**
+ * Records a successful POST /auth request in the auth_logs table.
+ * request_timestamp is set to the current time (UTC).
+ *
+ * @param {string} requestIP - The IP address the request came from.
+ * @param {number|null} [userId] - The id of the user who authenticated, or null if the
+ *                                 username isn't registered or wasn't provided.
+ * @returns {number} The id SQLite assigned to the new log entry.
+ */
+function insertAuthLog(requestIP, userId) {
+  const stmt = db.prepare('INSERT INTO auth_logs (request_ip, user_id, request_timestamp) VALUES (?, ?, CURRENT_TIMESTAMP)');
+  const info = stmt.run(requestIP, userId || null);
+  return info.lastInsertRowid;
+}
+
+/**
  * Encrypts a private key with AES-256-GCM and saves it, along with its expiry, to the database.
  *
  * @param {string} pem - The RSA private key as a PKCS#1 PEM string (plaintext).
@@ -136,7 +163,6 @@ function updateLastLogin(userId) {
 function insertKey(pem, exp) {
   const stmt = db.prepare('INSERT INTO keys (key, exp) VALUES (?, ?)');
   const info = stmt.run(encrypt(pem), exp);
-
   return info.lastInsertRowid;
 }
 
@@ -191,5 +217,6 @@ module.exports = {
   createUser,
   getUserByUsername,
   updateLastLogin,
+  insertAuthLog,
   getValidKeys
 };

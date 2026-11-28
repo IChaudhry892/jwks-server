@@ -14,7 +14,7 @@
 
 const express = require('express');
 const jwt = require('jsonwebtoken');
-const { getKey, getValidKeys, createUser } = require('./database');
+const { getKey, getValidKeys, createUser, getUserByUsername, updateLastLogin, insertAuthLog } = require('./database');
 const { rowToJWK } = require('./keyManager');
 const crypto = require('crypto');
 const argon2 = require('argon2');
@@ -36,6 +36,29 @@ const ARGON2_OPTIONS = {
   hashLength: 32,
   saltLength: 16
 };
+
+/**
+ * Extracts the username from a POST /auth request, used to find the user_id for
+ * the auth log. Checks the JSON body first, then an HTTP Basic Authorization
+ * header (base64 of "username:password"). The password is ignored.
+ *
+ * @param {import('express').Request} req - The incoming request.
+ * @returns {string|null} The username, or null if none was provided.
+ */
+function getRequestUsername(req) {
+  if (typeof req.body?.username === 'string' && req.body.username) {
+    return req.body.username;
+  } else if (req.headers['authorization']) {
+    const authHeader = req.headers['authorization'];
+    if (authHeader?.startsWith('Basic ')) {
+      const base64Credentials = authHeader.slice('Basic '.length);
+      const credentials = Buffer.from(base64Credentials, 'base64').toString('utf8');
+      const [username] = credentials.split(':');
+      return username;
+    }
+  }
+  return null;
+}
 
 // Parse JSON request bodies, e.g. {"username": "userABC", "password": "password123"} from the test client
 app.use(express.json());
@@ -74,6 +97,11 @@ app.get('/.well-known/jwks.json', (req, res) => {
  * Authentication is mocked for educational purposes: credentials sent as HTTP
  * Basic auth or a JSON body are accepted but not checked, and no body is required.
  *
+ * Each successful request is logged to the auth_logs table with the request IP
+ * and the user's id (null if the username isn't registered or wasn't provided).
+ * If the user is registered, their last_login is also updated. Requests that fail
+ * with a 500 are not logged.
+ *
  * @queryParam {string} [expired] - If present, issue a JWT signed with an expired key.
  * @returns {string} 200 - A signed JWT string.
  * @returns {Object} 500 - Internal server error if no appropriate key is found or signing fails.
@@ -102,6 +130,15 @@ app.post('/auth', (req, res) => {
       algorithm: 'RS256',
       keyid: String(targetKeyRow.kid),
     });
+
+    // Log the request IP and user ID (if any) to the auth_logs table
+    const username = getRequestUsername(req);
+    const user = username ? getUserByUsername(username) : null;
+    const requestIP = req.ip || req.socket.remoteAddress || 'unknown';
+    insertAuthLog(requestIP, user ? user.id : null);
+    if (user) {
+      updateLastLogin(user.id);
+    }
 
     return res.status(200).send(token);
   } catch (error) {
