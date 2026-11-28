@@ -2,11 +2,12 @@
  * Unit tests for keyManager.js: generateKey, ensureKeys, and rowToJWK.
  *
  * Tests run against an in-memory database (NODE_ENV=test), so the real key file is never touched.
+ * tests/setup.js provides a throwaway NOT_MY_KEY for encrypting the generated keys.
  */
 
 const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
-const { initializeDatabase, getKey, getValidKeys } = require('../database');
+const { initializeDatabase, getDatabase, getKey, getValidKeys } = require('../database');
 const { ensureKeys, generateKey, rowToJWK } = require('../keyManager');
 
 /** @returns {number} The current Unix timestamp in seconds. */
@@ -60,6 +61,14 @@ describe('generateKey()', () => {
     expect(row.exp).toBe(expiry);
     expect(row.key).toMatch(/^-----BEGIN RSA PRIVATE KEY-----/);
     expect(row.key).toContain('-----END RSA PRIVATE KEY-----');
+  });
+
+  test('should store the generated private key encrypted in the database', () => {
+    const { kid } = generateKey();
+
+    const raw = getDatabase().prepare('SELECT key FROM keys WHERE kid = ?').get(kid);
+    expect(Buffer.isBuffer(raw.key)).toBe(true);
+    expect(raw.key.includes('BEGIN RSA PRIVATE KEY')).toBe(false);
   });
 });
 
